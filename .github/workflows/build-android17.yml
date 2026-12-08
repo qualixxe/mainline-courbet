@@ -1,0 +1,118 @@
+name: Build Mainline Boot (courbet / Android 17)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'Репозиторий исходников ядра'
+        required: true
+        default: 'https://github.com'
+      kernel_branch:
+        description: 'Ветка ядра'
+        required: true
+        default: 'courbet_main'
+      use_llvm:
+        description: 'Собирать через Clang/LLVM'
+        type: boolean
+        default: false
+
+jobs:
+  build-a17:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout mainline-courbet
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache clang lld llvm \
+            curl flex git kmod libelf-dev libssl-dev \
+            gcc-aarch64-linux-gnu device-tree-compiler \
+            python3 cpio gzip xz-utils zip
+
+      - name: Clone Kernel Tree (courbet_main 6.17)
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" linux
+
+      - name: Apply Repository Patches & DTSI
+        run: |
+          cd linux
+          # Накладываем все .patch из папки patches/ (включая panel-k9a-dcs-write-seq.patch)
+          for p in ../patches/*.patch; do
+            [ -f "$p" ] && git apply "$p"
+          done
+
+          # Подключаем patches/courbet-usb-peripheral.dtsi к board dts, если ещё не подключён
+          DTS_FILE=$(find arch/arm64/boot/dts/qcom -name "sm7150-xiaomi-courbet.dts" | head -n 1)
+          if [ -f "../patches/courbet-usb-peripheral.dtsi" ] && [ -n "$DTS_FILE" ]; then
+            cp ../patches/courbet-usb-peripheral.dtsi "$(dirname "$DTS_FILE")/"
+            if ! grep -q "courbet-usb-peripheral.dtsi" "$DTS_FILE"; then
+              echo '#include "courbet-usb-peripheral.dtsi"' >> "$DTS_FILE"
+            fi
+          fi
+
+      - name: Merge Configs (base + courbet + android17)
+        run: |
+          mkdir -p linux/out
+          cp config/base.config linux/out/.config
+          
+          FRAGMENTS="config/courbet.fragment"
+          [ -f "config/android17.fragment" ] && FRAGMENTS="$FRAGMENTS config/android17.fragment"
+
+          cd linux
+          ./scripts/kconfig/merge_config.sh -m -O out out/.config $(for f in $FRAGMENTS; do echo "../$f"; done)
+
+          if [ "${{ inputs.use_llvm }}" == "true" ]; then
+            make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          else
+            make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          fi
+
+      - name: Compile Kernel, DTB and Modules
+        run: |
+          cd linux
+          if [ "${{ inputs.use_llvm }}" == "true" ]; then
+            BUILD_FLAGS="LLVM=1 LLVM_IAS=1"
+          else
+            BUILD_FLAGS="CROSS_COMPILE=aarch64-linux-gnu-"
+          fi
+
+          make -j$(nproc) O=out ARCH=arm64 $BUILD_FLAGS Image.gz qcom/sm7150-xiaomi-courbet.dtb modules
+
+      - name: Package Android 17 boot.img & Modules
+        run: |
+          mkdir -p dist/modules
+          cp linux/out/arch/arm64/boot/Image.gz dist/
+          cp linux/out/arch/arm64/boot/dts/qcom/sm7150-xiaomi-courbet.dtb dist/
+
+          # Пустой заглушечный ramdisk (для boot.img header v2 при загрузке с Android vendor_boot/rootfs)
+          mkdir -p empty_rd && (cd empty_rd && find . | cpio -H newc -o | gzip -9 > ../dist/ramdisk.cpio.gz)
+
+          # Сборка boot.img по параметрам из README (header v2, base 0x0, адреса из дампа courbet)
+          python3 scripts/mkbootimg.py \
+            --header_version 2 \
+            --kernel dist/Image.gz \
+            --ramdisk dist/ramdisk.cpio.gz \
+            --dtb dist/sm7150-xiaomi-courbet.dtb \
+            --pagesize 4096 \
+            --base 0x00000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x01000000 \
+            --tags_offset 0x00000100 \
+            --dtb_offset 0x01f00000 \
+            --os_version 0x1a00017a \
+            --cmdline "console=ttyMSM0,115200n8 androidboot.hardware=qcom androidboot.selinux=permissive init=/init" \
+            -o dist/boot-a17.img
+
+          cd linux
+          make O=out ARCH=arm64 INSTALL_MOD_PATH=../dist/modules modules_install
+          cd ../dist && zip -r9 ../courbet-mainline-a17-${{ github.run_number }}.zip .
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: courbet-mainline-a17-${{ github.run_number }}
+          path: courbet-mainline-a17-*.zip
+          retention-days: 14
