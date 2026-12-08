@@ -6,7 +6,7 @@ on:
       kernel_repo:
         description: 'Репозиторий исходников ядра'
         required: true
-        default: 'https://github.com'
+        default: 'https://github.com/kevinwidjaja21/linux.git'
       kernel_branch:
         description: 'Ветка ядра'
         required: true
